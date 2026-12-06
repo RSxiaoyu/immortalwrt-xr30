@@ -37,12 +37,21 @@ for mk in $(find target/linux/mediatek/image -name "*.mk" 2>/dev/null || find . 
 done
 
 # 3. 从 ImageBuilder 本地同源 base-files 提取 02_network / platform.sh 并注入 XR30 匹配项
+if [ -d etc/apk/keys ]; then
+    KEYS_DIR="etc/apk/keys"
+elif [ -d keys ]; then
+    KEYS_DIR="keys"
+else
+    KEYS_DIR="etc/apk/keys"
+    mkdir -p "$KEYS_DIR"
+fi
+
 APK_BIN=$(find staging_dir/host/bin -maxdepth 1 -name "apk" -type f | head -n 1)
 : "${APK_BIN:?Host apk binary not found in staging_dir/host/bin}"
 
 BASE_FILES_APK=$(find packages staging_dir/packages -name "base-files-*.apk" 2>/dev/null | head -n 1 || true)
 if [ -z "$BASE_FILES_APK" ]; then
-    "$APK_BIN" --repositories-file repositories --keys-dir etc/apk/keys fetch -o /tmp base-files
+    "$APK_BIN" --repositories-file repositories --keys-dir "$KEYS_DIR" fetch -o /tmp base-files
     BASE_FILES_APK=$(find /tmp -maxdepth 1 -name "base-files-*.apk" | head -n 1)
 fi
 : "${BASE_FILES_APK:?base-files-*.apk not found}"
@@ -64,7 +73,6 @@ fi
 echo "Injected $XR30_HOOKS XR30 hooks from local $(basename "$BASE_FILES_APK")"
 
 # 4. 注册仓库固定的 Nikki 公钥与 packages.adb 源到 ImageBuilder，由 apk 原生解析与验签
-mkdir -p etc/apk/keys
-cp "$REPO_DIR/files/etc/apk/keys/nikki.pem" etc/apk/keys/nikki.pem
+cp "$REPO_DIR/files/etc/apk/keys/nikki.pem" "$KEYS_DIR/nikki.pem"
 NIKKI_FEED="https://nikkinikki.pages.dev/SNAPSHOT/aarch64_cortex-a53/nikki/packages.adb"
 grep -qxF "$NIKKI_FEED" repositories || echo "$NIKKI_FEED" >> repositories

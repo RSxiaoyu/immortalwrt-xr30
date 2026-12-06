@@ -44,14 +44,17 @@ jobs:
           CID=$(docker run -d --rm -u 0 -v "$GITHUB_WORKSPACE:/work" "${{ env.IB_IMAGE }}" sleep infinity)
           trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
 
-          # 部分官方 snapshot 镜像采用惰性初始化（RUN_SETUP=0），需先执行 /builder/setup.sh 拉取并校验解压 ImageBuilder
-          if ! docker exec "$CID" test -d /builder/build_dir; then
-            if docker exec "$CID" test -f /builder/setup.sh; then
-              echo "Initializing ImageBuilder via /builder/setup.sh..."
-              docker exec "$CID" bash -c "cd /builder && bash ./setup.sh"
+          IB_DIR=$(docker exec "$CID" pwd)
+          echo "Container IB_DIR: $IB_DIR"
+          docker exec "$CID" ls -la "$IB_DIR"
+
+          # 部分官方 snapshot 镜像采用惰性初始化（RUN_SETUP=0），需先执行 setup.sh 拉取并校验解压 ImageBuilder
+          if ! docker exec "$CID" test -d "$IB_DIR/build_dir"; then
+            if docker exec "$CID" test -f "$IB_DIR/setup.sh"; then
+              echo "Initializing ImageBuilder via $IB_DIR/setup.sh..."
+              docker exec -e IB_DIR="$IB_DIR" "$CID" bash -c 'cd "$IB_DIR" && bash ./setup.sh'
             else
-              docker exec "$CID" ls -la /builder
-              echo "Error: /builder/build_dir and /builder/setup.sh both missing!"
+              echo "Error: $IB_DIR/build_dir and $IB_DIR/setup.sh both missing!"
               exit 1
             fi
           fi
@@ -60,8 +63,8 @@ jobs:
           if docker exec "$CID" sh -c 'command -v dtc >/dev/null && command -v fdtoverlay >/dev/null'; then
             DT_ARG="/work/dts/mt7981b-cmcc-xr30-nand.dtso"
           else
-            BASE_DTB=$(docker exec "$CID" sh -c 'find /builder/build_dir -name "image-*rax3000m.dtb" | head -n 1')
-            NAND_DTBO=$(docker exec "$CID" sh -c 'find /builder/build_dir -name "image-*rax3000m-nand.dtbo" | head -n 1')
+            BASE_DTB=$(docker exec -e IB_DIR="$IB_DIR" "$CID" sh -c 'find "$IB_DIR/build_dir" -name "image-*rax3000m.dtb" | head -n 1')
+            NAND_DTBO=$(docker exec -e IB_DIR="$IB_DIR" "$CID" sh -c 'find "$IB_DIR/build_dir" -name "image-*rax3000m-nand.dtbo" | head -n 1')
             : "${BASE_DTB:?Base DTB not found in container}" "${NAND_DTBO:?NAND DTBO not found in container}"
 
             dtc -@ -I dts -O dtb -o "$RUNNER_TEMP/xr30.dtbo" dts/mt7981b-cmcc-xr30-nand.dtso
@@ -72,23 +75,30 @@ jobs:
             DT_ARG="/tmp/xr30-nand.dtb"
           fi
 
-          docker exec -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e DT_ARG="$DT_ARG" "$CID" bash -c '
+          docker exec -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e IB_DIR="$IB_DIR" -e DT_ARG="$DT_ARG" "$CID" bash -c '
             set -euo pipefail
             chmod +x /work/scripts/patch_ib.sh
             chmod +x /work/files/etc/uci-defaults/* 2>/dev/null || true
 
-            /work/scripts/patch_ib.sh /builder "$DT_ARG"
+            /work/scripts/patch_ib.sh "$IB_DIR" "$DT_ARG"
 
             PACKAGES_LIST=$(grep -vE "^\s*(#|$)" /work/packages.txt | tr "\n" " ")
-            cd /builder
+            cd "$IB_DIR"
             make image PROFILE=cmcc_rax3000m \
               PACKAGES="$PACKAGES_LIST" \
               FILES=/work/files
 
             mkdir -p /work/release
-            OUTPUT_DIR=$(find /builder/bin -type d -name "filogic" | head -n 1)
+            OUTPUT_DIR=$(find "$IB_DIR/bin" -type d -name "filogic" | head -n 1)
             cd "$OUTPUT_DIR"
             ls -la *rax3000m* 2>/dev/null || true
+
+            # 暂存本地 profiles.json 供宿主机提取精确 version_code（不写入 release/）
+            if [ -f "$OUTPUT_DIR/profiles.json" ]; then
+              cp "$OUTPUT_DIR/profiles.json" /tmp/profiles.json
+            elif [ -f "$IB_DIR/profiles.json" ]; then
+              cp "$IB_DIR/profiles.json" /tmp/profiles.json
+            fi
 
             # 只保留 sysupgrade.itb + manifest，滤除 eMMC 引导产物
             for f in *rax3000m-squashfs-sysupgrade.itb *rax3000m.manifest; do
@@ -97,7 +107,7 @@ jobs:
             done
 
             cd /work/release
-            FWTOOL=$(find /builder/staging_dir/host/bin -name "fwtool" 2>/dev/null | head -n 1)
+            FWTOOL=$(find "$IB_DIR/staging_dir/host/bin" -name "fwtool" 2>/dev/null | head -n 1)
             if [ -x "$FWTOOL" ]; then
               for itb in *.itb; do
                 [ -f "$itb" ] || continue
@@ -110,7 +120,13 @@ jobs:
             chown -R "$HOST_UID:$HOST_GID" /work/release
           '
 
-          UPREV=$(ls release/ | grep -oP '(?<=snapshot-)r[0-9]+-[0-9a-f]+' | head -n 1 || true)
+          UPREV=""
+          if docker cp "$CID:/tmp/profiles.json" "$RUNNER_TEMP/profiles.json" 2>/dev/null; then
+            UPREV=$(jq -r '.version_code // empty' "$RUNNER_TEMP/profiles.json")
+          fi
+          if [ -z "$UPREV" ]; then
+            UPREV=$(ls release/ | grep -oP '(?<=snapshot-)r[0-9]+-[0-9a-f]+' | head -n 1 || true)
+          fi
           if [ -z "$UPREV" ]; then
             UPREV=$(curl -sLf --retry 3 "https://downloads.immortalwrt.org/snapshots/targets/mediatek/filogic/profiles.json" | jq -r '.version_code // empty')
           fi
