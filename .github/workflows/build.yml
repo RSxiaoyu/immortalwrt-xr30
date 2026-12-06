@@ -44,6 +44,18 @@ jobs:
           CID=$(docker run -d --rm -u 0 -v "$GITHUB_WORKSPACE:/work" "${{ env.IB_IMAGE }}" sleep infinity)
           trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
 
+          # 部分官方 snapshot 镜像采用惰性初始化（RUN_SETUP=0），需先执行 /builder/setup.sh 拉取并校验解压 ImageBuilder
+          if ! docker exec "$CID" test -d /builder/build_dir; then
+            if docker exec "$CID" test -f /builder/setup.sh; then
+              echo "Initializing ImageBuilder via /builder/setup.sh..."
+              docker exec "$CID" bash -c "cd /builder && bash ./setup.sh"
+            else
+              docker exec "$CID" ls -la /builder
+              echo "Error: /builder/build_dir and /builder/setup.sh both missing!"
+              exit 1
+            fi
+          fi
+
           # 若容器内缺少 dtc/fdtoverlay，则在宿主预编译并合并 DTB，避免在容器内折腾 sudo/apt
           if docker exec "$CID" sh -c 'command -v dtc >/dev/null && command -v fdtoverlay >/dev/null'; then
             DT_ARG="/work/dts/mt7981b-cmcc-xr30-nand.dtso"
