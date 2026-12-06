@@ -16,7 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  IB_IMAGE: immortalwrt/imagebuilder:mediatek-filogic-snapshot
+  IB_SUBPATH: snapshots/targets/mediatek/filogic
+  IB_TARBALL: immortalwrt-imagebuilder-mediatek-filogic.Linux-x86_64.tar.zst
   TZ: Asia/Shanghai
 
 permissions:
@@ -24,115 +25,114 @@ permissions:
 
 jobs:
   build:
-    name: Build via Official ImageBuilder Container
+    name: Build XR30 Snapshot Firmware
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install host dtc tools
+      - name: Install build dependencies
         run: |
           sudo apt-get -qq update
-          sudo apt-get -qq install -y device-tree-compiler
+          sudo apt-get -qq install -y zstd jq device-tree-compiler
 
-      - name: Build XR30 firmware in ImageBuilder container
+      # 与在线 packages.adb 同源获取 sha256sums，杜绝容器滞后导致的 kernel vermagic 冲突；
+      # 主站短暂 503 时自动回退官方一级镜像源
+      - name: Resolve upstream ImageBuilder checksum
+        id: upstream
+        run: |
+          set -euo pipefail
+          MIRROR=""
+          SUM=""
+          for base in "[https://downloads.immortalwrt.org](https://downloads.immortalwrt.org)" "[https://mirrors.pku.edu.cn/immortalwrt](https://mirrors.pku.edu.cn/immortalwrt)"; do
+            if curl -fsSL --retry 2 --connect-timeout 10 "$base/${{ env.IB_SUBPATH }}/sha256sums" -o "$RUNNER_TEMP/sha256sums" 2>/dev/null; then
+              SUM="$(awk -v f="${{ env.IB_TARBALL }}" '$2 == f || $2 == "*" f {print $1; exit}' "$RUNNER_TEMP/sha256sums")"
+              if [ -n "$SUM" ]; then
+                MIRROR="$base"
+                break
+              fi
+            fi
+          done
+          : "${MIRROR:?Failed to resolve sha256sums from all mirrors}"
+          echo "mirror=$MIRROR" >> "$GITHUB_OUTPUT"
+          echo "sha=$SUM" >> "$GITHUB_OUTPUT"
+          echo "Resolved ImageBuilder: $MIRROR (sha256:$SUM)"
+
+      - name: Restore ImageBuilder tarball cache
+        id: ib_cache
+        uses: actions/cache@v4
+        with:
+          path: ib.tar.zst
+          key: ib-filogic-snapshot-${{ steps.upstream.outputs.sha }}
+
+      - name: Download official ImageBuilder tarball
+        if: steps.ib_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 \
+            "${{ steps.upstream.outputs.mirror }}/${{ env.IB_SUBPATH }}/${{ env.IB_TARBALL }}" \
+            -o ib.tar.zst
+
+      - name: Verify, patch, and build firmware
         run: |
           set -euo pipefail
 
-          CID=$(docker run -d --rm -u 0 -v "$GITHUB_WORKSPACE:/work" "${{ env.IB_IMAGE }}" sleep infinity)
-          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+          echo "${{ steps.upstream.outputs.sha }}  ib.tar.zst" | sha256sum -c -
+          tar -I zstd -xf ib.tar.zst
+          IB_DIR="$(find . -maxdepth 1 -type d -name 'immortalwrt-imagebuilder-*' | head -n 1)"
+          : "${IB_DIR:?Extracted ImageBuilder directory not found}"
+          IB_DIR="$(cd "$IB_DIR" && pwd)"
 
-          IB_DIR=$(docker exec "$CID" pwd)
-          echo "Container IB_DIR: $IB_DIR"
-          docker exec "$CID" ls -la "$IB_DIR"
+          # 若主站不可用而回退到镜像源，同步切换 repositories 中的下载域名
+          if [ "${{ steps.upstream.outputs.mirror }}" != "[https://downloads.immortalwrt.org](https://downloads.immortalwrt.org)" ]; then
+            sed -i "s|[https://downloads.immortalwrt.org](https://downloads.immortalwrt.org)|${{ steps.upstream.outputs.mirror }}\vert{}g" "$IB_DIR/repositories"
+          fi
 
-          # 部分官方 snapshot 镜像采用惰性初始化（RUN_SETUP=0），需先执行 setup.sh 拉取并校验解压 ImageBuilder
-          if ! docker exec "$CID" test -d "$IB_DIR/build_dir"; then
-            if docker exec "$CID" test -f "$IB_DIR/setup.sh"; then
-              echo "Initializing ImageBuilder via $IB_DIR/setup.sh..."
-              docker exec -e IB_DIR="$IB_DIR" "$CID" bash -c 'cd "$IB_DIR" && bash ./setup.sh'
-            else
-              echo "Error: $IB_DIR/build_dir and $IB_DIR/setup.sh both missing!"
+          chmod +x scripts/patch_ib.sh
+          chmod +x files/etc/uci-defaults/* 2>/dev/null || true
+          ./scripts/patch_ib.sh "$IB_DIR"
+
+          PACKAGES_LIST="$(grep -vE '^\s*(#\vert{}$)' packages.txt | tr '\n' ' ')"
+          make -C "$IB_DIR" image \
+            PROFILE=cmcc_rax3000m \
+            PACKAGES="$PACKAGES_LIST" \
+            FILES="$GITHUB_WORKSPACE/files"
+
+          OUTPUT_DIR="$(find "$IB_DIR/bin" -type d -name 'filogic' | head -n 1)"
+          : "${OUTPUT_DIR:?Output directory not found}"
+
+          mkdir -p release
+          for f in "$OUTPUT_DIR"/*rax3000m-squashfs-sysupgrade.itb "$OUTPUT_DIR"/*rax3000m.manifest; do
+            [ -f "$f" ] || continue
+            base="$(basename "$f")"
+            cp -v "$f" "release/${base//cmcc_rax3000m/cmcc_xr30-nand}"
+          done
+
+          FWTOOL="$IB_DIR/staging_dir/host/bin/fwtool"
+          for itb in release/*.itb; do
+            [ -f "$itb" ] || { echo "Error: no sysupgrade.itb generated"; exit 1; }
+            META="$("$FWTOOL" -q -i /dev/stdout "$itb")"
+            echo "Verified metadata for $itb:$META"
+            echo "$META" | grep -q 'cmcc,xr30-nand' || {
+              echo "Error: cmcc,xr30-nand missing from sysupgrade metadata!"
               exit 1
-            fi
-          fi
+            }
+          done
 
-          # 若容器内缺少 dtc/fdtoverlay，则在宿主预编译并合并 DTB，避免在容器内折腾 sudo/apt
-          if docker exec "$CID" sh -c 'command -v dtc >/dev/null && command -v fdtoverlay >/dev/null'; then
-            DT_ARG="/work/dts/mt7981b-cmcc-xr30-nand.dtso"
-          else
-            BASE_DTB=$(docker exec -e IB_DIR="$IB_DIR" "$CID" sh -c 'find "$IB_DIR/build_dir" -name "image-*rax3000m.dtb" | head -n 1')
-            NAND_DTBO=$(docker exec -e IB_DIR="$IB_DIR" "$CID" sh -c 'find "$IB_DIR/build_dir" -name "image-*rax3000m-nand.dtbo" | head -n 1')
-            : "${BASE_DTB:?Base DTB not found in container}" "${NAND_DTBO:?NAND DTBO not found in container}"
-
-            dtc -@ -I dts -O dtb -o "$RUNNER_TEMP/xr30.dtbo" dts/mt7981b-cmcc-xr30-nand.dtso
-            docker cp "$CID:$BASE_DTB" "$RUNNER_TEMP/base.dtb"
-            docker cp "$CID:$NAND_DTBO" "$RUNNER_TEMP/nand.dtbo"
-            fdtoverlay -i "$RUNNER_TEMP/base.dtb" -o "$RUNNER_TEMP/xr30-nand.dtb" "$RUNNER_TEMP/nand.dtbo" "$RUNNER_TEMP/xr30.dtbo"
-            docker cp "$RUNNER_TEMP/xr30-nand.dtb" "$CID:/tmp/xr30-nand.dtb"
-            DT_ARG="/tmp/xr30-nand.dtb"
-          fi
-
-          docker exec -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e IB_DIR="$IB_DIR" -e DT_ARG="$DT_ARG" "$CID" bash -c '
-            set -euo pipefail
-            chmod +x /work/scripts/patch_ib.sh
-            chmod +x /work/files/etc/uci-defaults/* 2>/dev/null || true
-
-            /work/scripts/patch_ib.sh "$IB_DIR" "$DT_ARG"
-
-            PACKAGES_LIST=$(grep -vE "^\s*(#|$)" /work/packages.txt | tr "\n" " ")
-            cd "$IB_DIR"
-            make image PROFILE=cmcc_rax3000m \
-              PACKAGES="$PACKAGES_LIST" \
-              FILES=/work/files
-
-            mkdir -p /work/release
-            OUTPUT_DIR=$(find "$IB_DIR/bin" -type d -name "filogic" | head -n 1)
-            cd "$OUTPUT_DIR"
-            ls -la *rax3000m* 2>/dev/null || true
-
-            # 暂存本地 profiles.json 供宿主机提取精确 version_code（不写入 release/）
-            if [ -f "$OUTPUT_DIR/profiles.json" ]; then
-              cp "$OUTPUT_DIR/profiles.json" /tmp/profiles.json
-            elif [ -f "$IB_DIR/profiles.json" ]; then
-              cp "$IB_DIR/profiles.json" /tmp/profiles.json
-            fi
-
-            # 只保留 sysupgrade.itb + manifest，滤除 eMMC 引导产物
-            for f in *rax3000m-squashfs-sysupgrade.itb *rax3000m.manifest; do
-              [ -f "$f" ] || continue
-              cp -v "$f" "/work/release/${f//cmcc_rax3000m/cmcc_xr30-nand}"
-            done
-
-            cd /work/release
-            FWTOOL=$(find "$IB_DIR/staging_dir/host/bin" -name "fwtool" 2>/dev/null | head -n 1)
-            if [ -x "$FWTOOL" ]; then
-              for itb in *.itb; do
-                [ -f "$itb" ] || continue
-                echo "Inspecting verified metadata for $itb:"
-                "$FWTOOL" -q -i /dev/stdout "$itb" || true
-              done
-            fi
-
-            sha256sum *.itb *.manifest > sha256sums
-            chown -R "$HOST_UID:$HOST_GID" /work/release
-          '
+          (cd release && sha256sum *.itb *.manifest > sha256sums)
 
           UPREV=""
-          if docker cp "$CID:/tmp/profiles.json" "$RUNNER_TEMP/profiles.json" 2>/dev/null; then
-            UPREV=$(jq -r '.version_code // empty' "$RUNNER_TEMP/profiles.json")
+          if [ -f "$OUTPUT_DIR/profiles.json" ]; then
+            UPREV="$(jq -r '.version_code // empty' "$OUTPUT_DIR/profiles.json")"
           fi
           if [ -z "$UPREV" ]; then
-            UPREV=$(ls release/ | grep -oP '(?<=snapshot-)r[0-9]+-[0-9a-f]+' | head -n 1 || true)
+            UPREV="$(find release -maxdepth 1 -name '*.itb' -printf '%f\n' | grep -oP '(?<=snapshot-)r[0-9]+-[0-9a-f]+' | head -n 1 || true)"
           fi
-          if [ -z "$UPREV" ]; then
-            UPREV=$(curl -sLf --retry 3 "https://downloads.immortalwrt.org/snapshots/targets/mediatek/filogic/profiles.json" | jq -r '.version_code // empty')
-          fi
-          : "${UPREV:?Upstream rev not found}"
+          : "${UPREV:?Upstream revision not found}"
           echo "release_tag=snapshot-${UPREV}" >> "$GITHUB_ENV"
-          echo "Upstream rev: ${UPREV} -> release_tag=snapshot-${UPREV}"
+          echo "Built release_tag=snapshot-${UPREV}"
           ls -la release/
 
       - name: Upload Workflow Artifact
