@@ -2,11 +2,12 @@ name: Build
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '0 20 * * 0' # 每周一凌晨 04:00 (北京时间) 自动巡检构建并发布最新版本固件
+  # 实验阶段暂关闭定时巡检，合并回 snapshot 后再恢复
+  # schedule:
+  #   - cron: '0 20 * * 0'
   push:
     branches:
-      - snapshot
+      - exp/minimal-arch
     paths-ignore:
       - '**.md'
 
@@ -15,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  IB_URL: https://downloads.immortalwrt.org/snapshots/targets/mediatek/filogic/immortalwrt-imagebuilder-mediatek-filogic.Linux-x86_64.tar.zst
+  IB_IMAGE: immortalwrt/imagebuilder:mediatek-filogic-snapshot
   TZ: Asia/Shanghai
 
 permissions:
@@ -23,7 +24,7 @@ permissions:
 
 jobs:
   build:
-    name: Build via ImageBuilder
+    name: Build via Official ImageBuilder Container
     runs-on: ubuntu-24.04
     timeout-minutes: 25
 
@@ -31,113 +32,90 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build tools
+      - name: Install host dtc tools
         run: |
           sudo apt-get -qq update
-          sudo apt-get -qq install zstd jq device-tree-compiler
+          sudo apt-get -qq install -y device-tree-compiler
 
-      # 缓存 key 取上游 sha256sums 中的 tarball 摘要：上游重建即自动换 key
-      - name: Resolve upstream ImageBuilder identity
-        id: upstream
+      - name: Build XR30 firmware in ImageBuilder container
         run: |
           set -euo pipefail
-          SUM=$(curl -sLf --retry 3 --connect-timeout 10 "${IB_URL%/*}/sha256sums" \
-            | awk '/imagebuilder.*\.tar\.zst$/{print $1; exit}')
-          if [ -z "$SUM" ]; then
-            echo "Error: failed to resolve upstream ImageBuilder sha256!"
-            exit 1
+
+          CID=$(docker run -d --rm -u 0 -v "$GITHUB_WORKSPACE:/work" "${{ env.IB_IMAGE }}" sleep infinity)
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+
+          # 若容器内缺少 dtc/fdtoverlay，则在宿主预编译并合并 DTB，避免在容器内折腾 sudo/apt
+          if docker exec "$CID" sh -c 'command -v dtc >/dev/null && command -v fdtoverlay >/dev/null'; then
+            DT_ARG="/work/dts/mt7981b-cmcc-xr30-nand.dtso"
+          else
+            BASE_DTB=$(docker exec "$CID" sh -c 'find /builder/build_dir -name "image-*rax3000m.dtb" | head -n 1')
+            NAND_DTBO=$(docker exec "$CID" sh -c 'find /builder/build_dir -name "image-*rax3000m-nand.dtbo" | head -n 1')
+            : "${BASE_DTB:?Base DTB not found in container}" "${NAND_DTBO:?NAND DTBO not found in container}"
+
+            dtc -@ -I dts -O dtb -o "$RUNNER_TEMP/xr30.dtbo" dts/mt7981b-cmcc-xr30-nand.dtso
+            docker cp "$CID:$BASE_DTB" "$RUNNER_TEMP/base.dtb"
+            docker cp "$CID:$NAND_DTBO" "$RUNNER_TEMP/nand.dtbo"
+            fdtoverlay -i "$RUNNER_TEMP/base.dtb" -o "$RUNNER_TEMP/xr30-nand.dtb" "$RUNNER_TEMP/nand.dtbo" "$RUNNER_TEMP/xr30.dtbo"
+            docker cp "$RUNNER_TEMP/xr30-nand.dtb" "$CID:/tmp/xr30-nand.dtb"
+            DT_ARG="/tmp/xr30-nand.dtb"
           fi
-          echo "sha=${SUM}" >> "$GITHUB_OUTPUT"
-          echo "Upstream ImageBuilder sha256: ${SUM}"
 
-      - name: Restore ImageBuilder tarball
-        id: ib_cache
-        uses: actions/cache@v4
-        with:
-          path: ib.tar.zst
-          key: ib-${{ steps.upstream.outputs.sha }}
+          docker exec -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e DT_ARG="$DT_ARG" "$CID" bash -c '
+            set -euo pipefail
+            chmod +x /work/scripts/patch_ib.sh
+            chmod +x /work/files/etc/uci-defaults/* 2>/dev/null || true
 
-      - name: Download official ImageBuilder
-        if: steps.ib_cache.outputs.cache-hit != 'true'
-        run: |
-          echo "Downloading official ImageBuilder..."
-          curl -sLf --retry 3 --connect-timeout 10 --max-time 300 \
-            "${{ env.IB_URL }}" -o ib.tar.zst
-          echo "${{ steps.upstream.outputs.sha }}  ib.tar.zst" | sha256sum -c -
+            /work/scripts/patch_ib.sh /builder "$DT_ARG"
 
-      - name: Extract ImageBuilder
-        run: |
-          tar -I zstd -xf ib.tar.zst
-          IB_DIR=$(ls -d immortalwrt-imagebuilder-*)
-          echo "IB_DIR=$IB_DIR" >> $GITHUB_ENV
-          echo "Extracted to $IB_DIR"
+            PACKAGES_LIST=$(grep -vE "^\s*(#|$)" /work/packages.txt | tr "\n" " ")
+            cd /builder
+            make image PROFILE=cmcc_rax3000m \
+              PACKAGES="$PACKAGES_LIST" \
+              FILES=/work/files
 
-      - name: Inject XR30 profile and device tree
-        env:
-          UPSTREAM_BRANCH: master
-        run: |
-          chmod +x "$GITHUB_WORKSPACE/scripts/inject_xr30.sh"
-          "$GITHUB_WORKSPACE/scripts/inject_xr30.sh" "$IB_DIR" "$GITHUB_WORKSPACE/dts/mt7981b-cmcc-xr30-nand.dtso"
+            mkdir -p /work/release
+            OUTPUT_DIR=$(find /builder/bin -type d -name "filogic" | head -n 1)
+            cd "$OUTPUT_DIR"
+            ls -la *rax3000m* 2>/dev/null || true
 
-      - name: Build Firmware via ImageBuilder
-        run: |
-          cd "$IB_DIR"
-
-          chmod +x "$GITHUB_WORKSPACE/files/etc/uci-defaults/"* 2>/dev/null || true
-
-          PACKAGES_LIST="kmod-dummy kmod-nft-socket kmod-nft-tproxy kmod-tun kmod-inet-diag kmod-netlink-diag kmod-tcp-bbr kmod-usb3 kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat automount luci luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn luci-i18n-package-manager-zh-cn luci-theme-argon luci-app-ttyd luci-i18n-ttyd-zh-cn curl ca-bundle ip-full yq nikki luci-app-nikki luci-i18n-nikki-zh-cn mihomo-meta"
-
-          echo "Packaging firmware with USB 3.0, UAS, and Nikki..."
-          make image PROFILE=cmcc_rax3000m \
-            PACKAGES="$PACKAGES_LIST" \
-            FILES="$GITHUB_WORKSPACE/files"
-
-      - name: Prepare Release Artifacts
-        run: |
-          mkdir -p release
-          OUTPUT_DIR=$(find "$IB_DIR"/bin -type d -name "filogic" | head -n 1)
-          echo "Output directory: $OUTPUT_DIR"
-          cd "$OUTPUT_DIR"
-
-          echo "Generated raw files:"
-          ls -la *rax3000m* 2>/dev/null || true
-
-          # 只保留 sysupgrade.itb + manifest，滤除 eMMC 引导产物（XR30 为 NAND 设备，bootloader 归 bl-mt798x-xr30 仓库管）
-          for f in *rax3000m-squashfs-sysupgrade.itb *rax3000m.manifest; do
-            [ -f "$f" ] || continue
-            TARGET_NAME=$(echo "$f" | sed 's/cmcc_rax3000m/cmcc_xr30-nand/g')
-            cp -v "$f" "$GITHUB_WORKSPACE/release/$TARGET_NAME"
-          done
-
-          cd "$GITHUB_WORKSPACE/release"
-
-          # 校验生成的固件元数据，保证 sysupgrade 零拦截
-          FWTOOL=$(find "$GITHUB_WORKSPACE/$IB_DIR"/staging_dir/host/bin -name "fwtool" 2>/dev/null | head -n 1)
-          if [ -x "$FWTOOL" ]; then
-            for itb in *.itb; do
-              [ -f "$itb" ] || continue
-              echo "Inspecting verified metadata for $itb:"
-              "$FWTOOL" -q -i /dev/stdout "$itb" || true
+            # 只保留 sysupgrade.itb + manifest，滤除 eMMC 引导产物
+            for f in *rax3000m-squashfs-sysupgrade.itb *rax3000m.manifest; do
+              [ -f "$f" ] || continue
+              cp -v "$f" "/work/release/${f//cmcc_rax3000m/cmcc_xr30-nand}"
             done
-          fi
 
-          sha256sum *.itb *.manifest > sha256sums
+            cd /work/release
+            FWTOOL=$(find /builder/staging_dir/host/bin -name "fwtool" 2>/dev/null | head -n 1)
+            if [ -x "$FWTOOL" ]; then
+              for itb in *.itb; do
+                [ -f "$itb" ] || continue
+                echo "Inspecting verified metadata for $itb:"
+                "$FWTOOL" -q -i /dev/stdout "$itb" || true
+              done
+            fi
 
-          # 内容寻址: tag 由上游 rev 决定,同一上游内容重复构建时原地更新既有 Release (不产生新条目)
-          # 优先从产物文件名提取;上游改名无前缀时,从官方 profiles.json 的 version_code 兑底
-          UPREV=$(ls | grep -oP '(?<=snapshot-)r[0-9]+-[0-9a-f]+' | head -n 1)
+            sha256sum *.itb *.manifest > sha256sums
+            chown -R "$HOST_UID:$HOST_GID" /work/release
+          '
+
+          UPREV=$(ls release/ | grep -oP '(?<=snapshot-)r[0-9]+-[0-9a-f]+' | head -n 1 || true)
           if [ -z "$UPREV" ]; then
             UPREV=$(curl -sLf --retry 3 "https://downloads.immortalwrt.org/snapshots/targets/mediatek/filogic/profiles.json" | jq -r '.version_code // empty')
           fi
-          if [ -z "$UPREV" ]; then echo "Error: upstream rev not found!"; exit 1; fi
+          : "${UPREV:?Upstream rev not found}"
           echo "release_tag=snapshot-${UPREV}" >> "$GITHUB_ENV"
           echo "Upstream rev: ${UPREV} -> release_tag=snapshot-${UPREV}"
-          ls -la
+          ls -la release/
+
+      - name: Upload Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xr30-${{ env.release_tag }}
+          path: release/*
 
       - name: Create GitHub Release
+        if: github.ref == 'refs/heads/snapshot'
         uses: softprops/action-gh-release@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag_name: ${{ env.release_tag }}
           name: "${{ env.release_tag }}"

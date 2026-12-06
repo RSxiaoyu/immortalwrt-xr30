@@ -1,0 +1,36 @@
+# Kernel modules: networking, TPROXY, BBR, USB 3.0 & storage
+kmod-dummy
+kmod-nft-socket
+kmod-nft-tproxy
+kmod-tun
+kmod-inet-diag
+kmod-netlink-diag
+kmod-tcp-bbr
+kmod-usb3
+kmod-usb-storage
+kmod-usb-storage-uas
+kmod-fs-ext4
+kmod-fs-vfat
+kmod-fs-exfat
+automount
+
+# LuCI & localization
+luci
+luci-i18n-base-zh-cn
+luci-i18n-firewall-zh-cn
+luci-i18n-package-manager-zh-cn
+luci-theme-argon
+luci-app-ttyd
+luci-i18n-ttyd-zh-cn
+
+# CLI utilities
+curl
+ca-bundle
+ip-full
+yq
+
+# Nikki (from custom packages.adb feed)
+nikki
+luci-app-nikki
+luci-i18n-nikki-zh-cn
+mihomo-meta
