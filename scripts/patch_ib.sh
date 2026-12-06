@@ -5,7 +5,7 @@ IB_DIR="${1:-}"
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DTSO="${2:-$REPO_DIR/dts/mt7981b-cmcc-xr30-nand.dtso}"
 
-if [ -z "$IB_DIR" ] || [ ! -d "$IB_DIR" ] \vert{}\vert{} [ ! -f "$DTSO" ]; then
+if [ -z "$IB_DIR" ] || [ ! -d "$IB_DIR" ] || [ ! -f "$DTSO" ]; then
     echo "Usage: $0 <ImageBuilder_Directory> [XR30_DTSO]"
     exit 1
 fi
@@ -30,7 +30,7 @@ echo "Injected XR30 DTB into $BASE_DTB"
 
 # 2. 精确锚定 cmcc_rax3000m，注入 SUPPORTED_DEVICES 避免 sysupgrade 校验拦截
 MK_FILE="target/linux/mediatek/image/filogic.mk"
-[ -f "$MK_FILE" ] \vert{}\vert{} { echo "Error: $MK_FILE not found"; exit 1; }
+[ -f "$MK_FILE" ] || { echo "Error: $MK_FILE not found"; exit 1; }
 if ! grep -q 'cmcc,xr30-nand' "$MK_FILE"; then
     grep -qx 'define Device/cmcc_rax3000m' "$MK_FILE" || {
         echo "Error: define Device/cmcc_rax3000m not found in $MK_FILE"
@@ -73,5 +73,5 @@ mkdir -p keys
 cp "$REPO_DIR/files/etc/apk/keys/nikki.pem" keys/nikki.pem
 while IFS= read -r feed; do
     [ -n "$feed" ] || continue
-    grep -qxF "$feed" repositories \vert{}\vert{} echo "$feed" >> repositories
+    grep -qxF "$feed" repositories || echo "$feed" >> repositories
 done < "$REPO_DIR/files/etc/apk/repositories.d/customfeeds.list"

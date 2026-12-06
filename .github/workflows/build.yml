@@ -46,7 +46,7 @@ jobs:
           set -euo pipefail
           MIRROR=""
           SUM=""
-          for base in "[https://downloads.immortalwrt.org](https://downloads.immortalwrt.org)" "[https://mirrors.pku.edu.cn/immortalwrt](https://mirrors.pku.edu.cn/immortalwrt)"; do
+          for base in "https://downloads.immortalwrt.org" "https://mirrors.pku.edu.cn/immortalwrt"; do
             if curl -fsSL --retry 2 --connect-timeout 10 "$base/${{ env.IB_SUBPATH }}/sha256sums" -o "$RUNNER_TEMP/sha256sums" 2>/dev/null; then
               SUM="$(awk -v f="${{ env.IB_TARBALL }}" '$2 == f || $2 == "*" f {print $1; exit}' "$RUNNER_TEMP/sha256sums")"
               if [ -n "$SUM" ]; then
@@ -86,15 +86,15 @@ jobs:
           IB_DIR="$(cd "$IB_DIR" && pwd)"
 
           # 若主站不可用而回退到镜像源，同步切换 repositories 中的下载域名
-          if [ "${{ steps.upstream.outputs.mirror }}" != "[https://downloads.immortalwrt.org](https://downloads.immortalwrt.org)" ]; then
-            sed -i "s|[https://downloads.immortalwrt.org](https://downloads.immortalwrt.org)|${{ steps.upstream.outputs.mirror }}\vert{}g" "$IB_DIR/repositories"
+          if [ "${{ steps.upstream.outputs.mirror }}" != "https://downloads.immortalwrt.org" ]; then
+            sed -i "s|https://downloads.immortalwrt.org|${{ steps.upstream.outputs.mirror }}|g" "$IB_DIR/repositories"
           fi
 
           chmod +x scripts/patch_ib.sh
           chmod +x files/etc/uci-defaults/* 2>/dev/null || true
           ./scripts/patch_ib.sh "$IB_DIR"
 
-          PACKAGES_LIST="$(grep -vE '^\s*(#\vert{}$)' packages.txt | tr '\n' ' ')"
+          PACKAGES_LIST="$(grep -vE '^\s*(#|$)' packages.txt | tr '\n' ' ')"
           make -C "$IB_DIR" image \
             PROFILE=cmcc_rax3000m \
             PACKAGES="$PACKAGES_LIST" \
