@@ -36,11 +36,11 @@
 		};
 	};
 
-	// XR30 无 GPIO12 蓝灯,删除
+	// XR30 无 GPIO12 蓝灯,禁用
 	fragment@3 {
-		target-path = "/gpio-leds";
+		target-path = "/gpio-leds/led-1";
 		__overlay__ {
-			/delete-node/ led-1;
+			status = "disabled";
 		};
 	};
 
@@ -49,14 +49,6 @@
 		target-path = "/soc/spi@1100a000/spi_nand@0/partitions/partition@580000";
 		__overlay__ {
 			reg = <0x580000 0x7a80000>;
-		};
-	};
-
-	// 保持与完整 DTS 时代一致的 bootargs
-	fragment@5 {
-		target = <&chosen>;
-		__overlay__ {
-			bootargs = "root=/dev/fit0 rootwait";
 		};
 	};
 };

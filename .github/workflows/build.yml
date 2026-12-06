@@ -6,8 +6,9 @@ on:
     - cron: '0 20 * * 0' # 每周一凌晨 04:00 (北京时间) 自动巡检构建并发布最新版本固件
   push:
     branches:
-      - main
       - snapshot
+    paths-ignore:
+      - '**.md'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -24,7 +25,7 @@ jobs:
   build:
     name: Build via ImageBuilder
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -39,10 +40,15 @@ jobs:
       - name: Resolve upstream ImageBuilder identity
         id: upstream
         run: |
-          SUM=$(curl -sL --retry 3 --connect-timeout 10 "${IB_URL%/*}/sha256sums" \
+          set -euo pipefail
+          SUM=$(curl -sLf --retry 3 --connect-timeout 10 "${IB_URL%/*}/sha256sums" \
             | awk '/imagebuilder.*\.tar\.zst$/{print $1; exit}')
-          echo "sha=${SUM:-unknown}" >> $GITHUB_OUTPUT
-          echo "Upstream ImageBuilder sha256: ${SUM:-unknown}"
+          if [ -z "$SUM" ]; then
+            echo "Error: failed to resolve upstream ImageBuilder sha256!"
+            exit 1
+          fi
+          echo "sha=${SUM}" >> "$GITHUB_OUTPUT"
+          echo "Upstream ImageBuilder sha256: ${SUM}"
 
       - name: Restore ImageBuilder tarball
         id: ib_cache
@@ -55,8 +61,9 @@ jobs:
         if: steps.ib_cache.outputs.cache-hit != 'true'
         run: |
           echo "Downloading official ImageBuilder..."
-          curl -sL --retry 3 --connect-timeout 10 --max-time 900 \
+          curl -sLf --retry 3 --connect-timeout 10 --max-time 300 \
             "${{ env.IB_URL }}" -o ib.tar.zst
+          echo "${{ steps.upstream.outputs.sha }}  ib.tar.zst" | sha256sum -c -
 
       - name: Extract ImageBuilder
         run: |
@@ -67,7 +74,7 @@ jobs:
 
       - name: Inject XR30 profile and device tree
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_BRANCH: master
         run: |
           chmod +x "$GITHUB_WORKSPACE/scripts/inject_xr30.sh"
           "$GITHUB_WORKSPACE/scripts/inject_xr30.sh" "$IB_DIR" "$GITHUB_WORKSPACE/dts/mt7981b-cmcc-xr30-nand.dtso"
@@ -78,7 +85,7 @@ jobs:
 
           chmod +x "$GITHUB_WORKSPACE/files/etc/uci-defaults/"* 2>/dev/null || true
 
-          PACKAGES_LIST="kmod-dummy kmod-nft-socket kmod-nft-tproxy kmod-tun kmod-inet-diag kmod-netlink-diag kmod-tcp-bbr kmod-usb3 kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat automount luci luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn luci-i18n-package-manager-zh-cn luci-theme-argon luci-app-ttyd luci-i18n-ttyd-zh-cn curl ca-bundle ip-full -procd-ujail procd yq nikki luci-app-nikki luci-i18n-nikki-zh-cn mihomo-meta"
+          PACKAGES_LIST="kmod-dummy kmod-nft-socket kmod-nft-tproxy kmod-tun kmod-inet-diag kmod-netlink-diag kmod-tcp-bbr kmod-usb3 kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-fs-vfat kmod-fs-exfat automount luci luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn luci-i18n-package-manager-zh-cn luci-theme-argon luci-app-ttyd luci-i18n-ttyd-zh-cn curl ca-bundle ip-full yq nikki luci-app-nikki luci-i18n-nikki-zh-cn mihomo-meta"
 
           echo "Packaging firmware with USB 3.0, UAS, and Nikki..."
           make image PROFILE=cmcc_rax3000m \
@@ -114,13 +121,13 @@ jobs:
             done
           fi
 
-          sha256sum * > sha256sums
+          sha256sum *.itb *.manifest > sha256sums
 
           # 内容寻址: tag 由上游 rev 决定,同一上游内容重复构建时原地更新既有 Release (不产生新条目)
           # 优先从产物文件名提取;上游改名无前缀时,从官方 profiles.json 的 version_code 兑底
           UPREV=$(ls | grep -oP '(?<=snapshot-)r[0-9]+-[0-9a-f]+' | head -n 1)
           if [ -z "$UPREV" ]; then
-            UPREV=$(curl -sL --retry 3 "https://downloads.immortalwrt.org/snapshots/targets/mediatek/filogic/profiles.json" | grep -oP '(?<="version_code":")[^"]+' | head -n 1)
+            UPREV=$(curl -sLf --retry 3 "https://downloads.immortalwrt.org/snapshots/targets/mediatek/filogic/profiles.json" | jq -r '.version_code // empty')
           fi
           if [ -z "$UPREV" ]; then echo "Error: upstream rev not found!"; exit 1; fi
           echo "release_tag=snapshot-${UPREV}" >> "$GITHUB_ENV"

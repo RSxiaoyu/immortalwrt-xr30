@@ -9,10 +9,9 @@ uci -q commit firewall || true
 uci -q set network.globals.packet_steering='1'
 uci -q commit network || true
 
-# 3. 优化 TCP BBR 拥塞控制与 FQ 队列
+# 3. 开启 TCP BBR 拥塞控制 (沿用内核原生默认 fq_codel)
 mkdir -p /etc/sysctl.d
 cat << 'EOF' > /etc/sysctl.d/99-bbr.conf
-net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
 EOF
 sysctl -p /etc/sysctl.d/99-bbr.conf 2>/dev/null || true
