@@ -122,28 +122,77 @@ jobs:
 
           (cd release && sha256sum *.itb *.manifest > sha256sums)
 
-          UPREV=""
-          if [ -f "$OUTPUT_DIR/profiles.json" ]; then
-            UPREV="$(jq -r '.version_code // empty' "$OUTPUT_DIR/profiles.json")"
-          fi
-          if [ -z "$UPREV" ]; then
-            UPREV="$(find release -maxdepth 1 -name '*.itb' -printf '%f\n' | grep -oP '(?<=snapshot-)r[0-9]+-[0-9a-f]+' | head -n 1 || true)"
-          fi
-          : "${UPREV:?Upstream revision not found}"
-          echo "release_tag=snapshot-${UPREV}" >> "$GITHUB_ENV"
-          echo "Built release_tag=snapshot-${UPREV}"
+          UPREV="$(jq -re '.version_code' "$OUTPUT_DIR/profiles.json")"
+          echo "UPREV=$UPREV" >> "$GITHUB_ENV"
+          echo "Built UPREV=$UPREV"
           ls -la release/
 
       - name: Upload Workflow Artifact
+        if: github.ref != 'refs/heads/snapshot'
         uses: actions/upload-artifact@v4
         with:
-          name: xr30-${{ env.release_tag }}
+          name: xr30-snapshot-${{ env.UPREV }}
           path: release/*
+
+      - name: Prepare release body and sync latest tag
+        if: github.ref == 'refs/heads/snapshot'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          KERNEL_VER="$(awk '$1 == "kernel" {print $3; exit}' release/*.manifest)"
+          NIKKI_VER="$(awk '$1 == "nikki" {print $3; exit}' release/*.manifest)"
+          MIHOMO_VER="$(awk '$1 == "mihomo-meta" {print $3; exit}' release/*.manifest)"
+          : "${KERNEL_VER:?kernel version not found in manifest}"
+          : "${NIKKI_VER:?nikki version not found in manifest}"
+          : "${MIHOMO_VER:?mihomo-meta version not found in manifest}"
+
+          UPSTREAM_SHA="${UPREV#*-}"
+          BODY_FILE="$RUNNER_TEMP/release_body.md"
+
+          cat > "$BODY_FILE" <<EOF
+          | Component | Version |
+          | --- | --- |
+          | Upstream | \`${UPREV}\` |
+          | Kernel | \`${KERNEL_VER}\` |
+          | Nikki | \`${NIKKI_VER}\` |
+          | Mihomo | \`${MIHOMO_VER}\` |
+
+          EOF
+
+          PREV_SHA=""
+          LATEST_TAG="$(git ls-remote --tags origin refs/tags/latest)"
+          if [ -n "$LATEST_TAG" ]; then
+            PREV_NAME="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/latest" --jq '.name')"
+            PREV_SHA="$(sed -nE 's/.*\(r[0-9]+-([0-9a-f]+)\).*/\1/p' <<< "$PREV_NAME")"
+          fi
+
+          if [ -n "$PREV_SHA" ] && [ "$PREV_SHA" != "$UPSTREAM_SHA" ]; then
+            {
+              echo "### Upstream Changes (\`${PREV_SHA}...${UPSTREAM_SHA}\`)"
+              gh api "repos/immortalwrt/immortalwrt/compare/${PREV_SHA}...${UPSTREAM_SHA}" \
+                --jq '.commits | reverse | .[:15][] | "- [`\(.sha[:7])`](\(.html_url)) \(.commit.message | split("\n")[0])"'
+              echo ""
+              echo "[Compare \`${PREV_SHA}...${UPSTREAM_SHA}\`](https://github.com/immortalwrt/immortalwrt/compare/${PREV_SHA}...${UPSTREAM_SHA})"
+            } >> "$BODY_FILE"
+          else
+            {
+              echo "### Recent Upstream Commits (\`${UPSTREAM_SHA}\`)"
+              gh api "repos/immortalwrt/immortalwrt/commits?sha=${UPSTREAM_SHA}&per_page=10" \
+                --jq '.[] | "- [`\(.sha[:7])`](\(.html_url)) \(.commit.message | split("\n")[0])"'
+            } >> "$BODY_FILE"
+          fi
+
+          git tag -f latest
+          git push -f origin latest
 
       - name: Create GitHub Release
         if: github.ref == 'refs/heads/snapshot'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ env.release_tag }}
-          name: "${{ env.release_tag }}"
+          tag_name: latest
+          name: "ImmortalWrt Snapshot (${{ env.UPREV }})"
+          body_path: ${{ runner.temp }}/release_body.md
+          make_latest: true
           files: release/*
