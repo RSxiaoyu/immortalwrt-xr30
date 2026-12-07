@@ -3,7 +3,7 @@
 // CMCC XR30 (NAND U-Boot mod) 增量设备树 overlay。
 // 基底 = 上游 CMCC RAX3000M NAND DTB (ImageBuilder build_dir 中已编译),构建时由
 // scripts/patch_ib.sh 通过 fdtoverlay 应用。只维护与 RAX3000M 的真实差异。
-// 常量内联: GPIO_ACTIVE_LOW=1, LED_COLOR_ID_WHITE=7 (避免拉取 dt-bindings 头文件)
+// 常量内联: GPIO_ACTIVE_LOW=1, LED_COLOR_ID_WHITE=0 (避免拉取 dt-bindings 头文件)
 
 /dts-v1/;
 /plugin/;
@@ -31,7 +31,7 @@
 	fragment@2 {
 		target = <&green_led>;
 		__overlay__ {
-			color = <7>;
+			color = <0>;
 			gpios = <&pio 34 1>;
 		};
 	};

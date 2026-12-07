@@ -8,8 +8,7 @@
 Argon 主题、TTYD 终端、Nikki (Mihomo)
 
 ## 分支
-- `snapshot` 自动触发
-- `25.12` 手动触发
+- `snapshot` 自动触发（推送 / 每周巡检）
 
 ## 相关项目
 1. DHCP U-boot [bl-mt798x-xr30](https://github.com/RSxiaoyu/bl-mt798x-xr30) 
