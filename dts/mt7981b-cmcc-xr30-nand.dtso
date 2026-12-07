@@ -44,11 +44,12 @@
 		};
 	};
 
-	// XR30 UBI 分区铺满整片 128MB (上游 RAX3000M 尾部留有保留区)
+	// XR30 UBI 分区铺满实际 SPI-NAND 容量 (0x0 = MTDPART_SIZ_FULL, 与 bl-mt798x-xr30 的 -(ubi) 对齐:
+	// 128MB 原机为 0x7a80000, 256MB 改机为 0xfa80000; 上游 RAX3000M 硬编码且尾部留有保留区)
 	fragment@4 {
 		target-path = "/soc/spi@1100a000/spi_nand@0/partitions/partition@580000";
 		__overlay__ {
-			reg = <0x580000 0x7a80000>;
+			reg = <0x580000 0x0>;
 		};
 	};
 };
